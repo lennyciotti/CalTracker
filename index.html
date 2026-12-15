@@ -350,23 +350,43 @@ async function searchUSDA(q) {
   const j = await r.json();
   return (j.foods || []).map(fromUSDA).filter(Boolean);
 }
-// Pret US menu: bundled file (pret-us.json), pulled from pret.com product pages
-let pretMenu = null;
+// Restaurant chains: bundled menu files, pulled from each chain's own US nutrition info.
+// Pret rows are [name, sku, cat, kcal, p, c, f, note?]; the others are [name, id, cat, kcal, p, c, f, servingLabel, note?].
+const CHAINS = [
+  { id: 'pret', brand: 'Pret A Manger', file: 'pret-us.json', label: 'Pret A Manger (US menu)', src: 'pret.com US menu', alias: ['pret', 'prets', "pret's", 'manger'] },
+  { id: 'subway', brand: 'Subway', file: 'chains/subway.json', label: 'Subway', src: 'subway.com US nutrition', alias: ['subway', 'subways', "subway's"] },
+  { id: 'chipotle', brand: 'Chipotle', file: 'chains/chipotle.json', label: 'Chipotle', src: 'chipotle.com nutrition', alias: ['chipotle', 'chipotles', "chipotle's"] },
+  { id: 'dig', brand: 'Dig', file: 'chains/dig.json', label: 'Dig (Dig Inn)', src: 'Dig nutrition', alias: ['dig', 'diginn', 'inn'] },
+  { id: 'dominos', brand: "Domino's", file: 'chains/dominos.json', label: "Domino's", src: "dominos.com nutrition", alias: ['dominos', "domino's", 'domino'] },
+];
+const FILLER = new Set(['a', 'at', 'from', 'the', 'and', '&']);
+const chainMenus = {};
 const norm = s => String(s).normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[’`]/g, "'").toLowerCase();
-async function loadPret() {
-  if (pretMenu) return pretMenu;
-  const j = await fetch('pret-us.json').then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); });
-  pretMenu = j.items.map(([name, sku, cat, kcal, p, c, f, note]) => Object.defineProperty({
-    key: 'pret:' + sku, src: 'pret', name, brand: 'Pret A Manger', note, servingLabel: '1 item', servingG: null,
-    n: { kcal, p, c, f } }, 'hay', { value: norm(name + ' ' + cat) })); // hidden search text, not saved with entries
-  pretMenu.fetched = j.fetched;
-  return pretMenu;
+async function loadChain(c) {
+  if (chainMenus[c.id]) return chainMenus[c.id];
+  const j = await fetch(c.file).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); });
+  return chainMenus[c.id] = j.items.map(r => {
+    const [name, id, cat, kcal, p, cb, f] = r, pret = c.id === 'pret';
+    return Object.defineProperty({
+      key: c.id + ':' + id, src: c.id, name, brand: c.brand, note: (pret ? r[7] : r[8]) || undefined,
+      servingLabel: (pret ? null : r[7]) || '1 item', servingG: null,
+      n: { kcal, p, c: cb, f } }, 'hay', { value: norm(name + ' ' + cat) }); // hidden search text, not saved with entries
+  }).sort((a, b) => partRow(a) - partRow(b)); // whole menu items first, add-on parts (pizza toppings, crusts) last
 }
-async function searchPret(q) {
-  const menu = await loadPret();
-  const words = norm(q).split(/\s+/).filter(w => w && !/^(pret|prets|pret's|a|manger)$/.test(w));
-  if (!words.length) return /pret/.test(norm(q)) ? menu.slice(0, 40) : []; // just "pret": show the menu
-  return menu.filter(f => words.every(w => f.hay.includes(w))).slice(0, 25);
+const partRow = f => / toppings$|crust component/.test(f.hay) ? 1 : 0;
+// "subway turkey" searches only Subway; "subway" alone lists its menu; "turkey" searches every chain.
+async function searchChains(q) {
+  const all = norm(q).split(/\s+/).filter(w => w && !FILLER.has(w));
+  const menus = await Promise.all(CHAINS.map(c => loadChain(c).catch(() => [])));
+  const match = (m, words, n) => m.filter(f => words.every(w => f.hay.includes(w))).slice(0, n);
+  const out = {}, named = CHAINS.filter(c => all.some(w => c.alias.includes(w)));
+  for (const c of named) {
+    const words = all.filter(w => !c.alias.includes(w)), m = menus[CHAINS.indexOf(c)];
+    out[c.id] = words.length ? match(m, words, 40) : m.slice(0, 60);
+  }
+  if (Object.values(out).some(l => l.length)) return out;
+  CHAINS.forEach((c, i) => out[c.id] = match(menus[i], all, 10)); // also covers "chipotle mayo" with no Chipotle match
+  return out;
 }
 async function lookupBarcode(code) {
   code = code.replace(/\D/g, '');
@@ -506,7 +526,7 @@ function renderSettings() {
     <input type="file" id="importFile" accept="application/json,.json" hidden>
     <button class="btn danger block" data-act="reset">Erase all data</button>
   </div>
-  <p class="sub" style="text-align:center">Barcode data: Open Food Facts · Generic foods: USDA FoodData Central · Pret: pret.com US menu (pulled Dec 15, 2026)</p>`;
+  <p class="sub" style="text-align:center">Barcode data: Open Food Facts · Generic foods: USDA FoodData Central · Restaurants: each chain's own US nutrition info (pulled Dec 15, 2026)</p>`;
   const chk = () => { const k = num($('#gK').value) || 0, cal = (num($('#gP').value) || 0) * 4 + (num($('#gC').value) || 0) * 4 + (num($('#gF').value) || 0) * 9;
     $('#macroCheck').textContent = `Macros add up to ${r0(cal)} kcal${k ? ` (${cal > k ? '+' : ''}${r0(cal - k)} vs. calorie goal)` : ''}.`; };
   ['gK', 'gP', 'gC', 'gF'].forEach(id => $('#' + id).addEventListener('input', chk)); chk();
@@ -542,10 +562,10 @@ function foodRows(list) {
 function renderAddBody() {
   const body = $('#addBody'); if (!body) return;
   if (A.res) {
-    const { local, usda, off, usdaErr, offErr, pret } = A.res;
+    const { local, usda, off, usdaErr, offErr, chains } = A.res;
     let h = '';
     if (local.length) h += `<div class="sect">Your foods</div><div class="list">${foodRows(local)}</div>`;
-    if (pret && pret.length) h += `<div class="sect">Pret A Manger (US menu)</div><div class="list">${foodRows(pret)}</div>`;
+    if (chains) CHAINS.forEach(c => { const l = chains[c.id]; if (l && l.length) h += `<div class="sect">${esc(c.label)}</div><div class="list">${foodRows(l)}</div>`; });
     h += `<div class="sect">Generic (USDA)</div>` + (usda ? (usda.length ? `<div class="list">${foodRows(usda)}</div>` : '<div class="empty">No matches.</div>') : usdaErr ? `<div class="empty">USDA search failed: ${esc(usdaErr)}</div>` : '<div class="spin"></div>');
     h += `<div class="sect">Brands (Open Food Facts)</div>` + (off ? (off.length ? `<div class="list">${foodRows(off)}</div>` : '<div class="empty">No matches.</div>') : offErr ? `<div class="empty">Open Food Facts search failed: ${esc(offErr)}</div>` : '<div class="spin"></div>');
     h += `<button class="btn block" data-act="create">Can't find it? Create a food</button>`;
@@ -573,7 +593,7 @@ async function doSearch(q) {
   A.res = { local, usda: null, off: null }; renderAddBody();
   const upd = (k, p) => p.then(v => { if (seq === searchSeq && A?.res) { A.res[k] = v; renderAddBody(); } })
     .catch(e => { if (seq === searchSeq && A?.res) { A.res[k + 'Err'] = e.message || 'network error'; renderAddBody(); } });
-  upd('pret', searchPret(q)); upd('usda', searchUSDA(q)); upd('off', searchOFF(q));
+  upd('chains', searchChains(q)); upd('usda', searchUSDA(q)); upd('off', searchOFF(q));
 }
 
 function openFood(food, opts = {}) {
@@ -599,7 +619,7 @@ function renderFood() {
   inner.innerHTML = `<header class="sheethead"><button class="icon" data-act="${D.back ? 'back' : 'close'}" aria-label="Back">${D.back ? '‹' : '✕'}</button><h2>${D.entryId ? 'Edit entry' : 'Add food'}</h2>
     ${canStar ? `<button class="icon star ${f.mine ? 'on' : ''}" data-act="star" aria-label="Save to My foods">${f.mine ? '★' : '☆'}</button>` : '<span></span>'}</header>
   <div class="fname">${esc(f.name)}</div>
-  <div class="sub">${esc([f.brand, { off: 'Open Food Facts', usda: 'USDA', my: 'My food', pret: 'pret.com US menu' }[f.src], f.barcode].filter(Boolean).join(' · '))}</div>
+  <div class="sub">${esc([f.brand, ({ off: 'Open Food Facts', usda: 'USDA', my: 'My food' }[f.src] || CHAINS.find(c => c.id === f.src)?.src), f.barcode].filter(Boolean).join(' · '))}</div>
   ${f.note ? `<div class="note">⚠️ ${esc(f.note)}</div>` : ''}
   <div class="card" style="margin-top:12px">
     <div class="grid2"><label>Amount<select id="qsel">${PORTIONS.map(p => `<option value="${p}">${fmtQty(p)}</option>`).join('')}<option value="custom">Other amount…</option></select></label>
