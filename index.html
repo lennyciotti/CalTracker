@@ -23,6 +23,7 @@
     --p:#60a5fa; --c:#fbbf24; --f:#c084fc; }
 }
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 html,body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;-webkit-tap-highlight-color:transparent}
 .app{max-width:560px;margin:0 auto;padding:calc(8px + env(safe-area-inset-top)) 14px calc(90px + env(safe-area-inset-bottom))}
 button{font:inherit;color:inherit;background:none;border:0;cursor:pointer;padding:0}
@@ -183,26 +184,92 @@ let S = (() => { try { const d = JSON.parse(localStorage.getItem(KEY)); if (d) {
 const save = () => localStorage.setItem(KEY, JSON.stringify(S));
 
 /* ---------- nutrition math ---------- */
+// volume units in ml; weight units in g
+const VOL = { cup: 236.588, tbsp: 14.7868, tsp: 4.92892, floz: 29.5735 };
+const WT = { g: 1, oz: 28.3495 };
+const UNIT_NAME = { cup: ['cup', 'cups'], tbsp: ['tbsp', 'tbsp'], tsp: ['tsp', 'tsp'], floz: ['fl oz', 'fl oz'], g: ['g', 'g'], oz: ['oz', 'oz'] };
+const FRAC = { '½': 1/2, '⅓': 1/3, '⅔': 2/3, '¼': 1/4, '¾': 3/4, '⅛': 1/8 };
+const PORTIONS = [1/8, 1/4, 1/3, 1/2, 2/3, 3/4, 1, 1.5, 2, 3];
+
+// "2", "1.5", "1/2", "1 1/2", "1½" -> number
+function parseQty(s) {
+  s = String(s ?? '').replace(/[½⅓⅔¼¾⅛]/g, c => ' ' + FRAC[c] + ' ').replace(',', '.').trim();
+  if (!s) return null;
+  let tot = 0;
+  for (const part of s.split(/\s+/)) {
+    const m = part.match(/^(\d+)\/(\d+)$/);
+    if (m && +m[2]) tot += m[1] / m[2];
+    else if (/^\d*\.?\d+$/.test(part)) tot += +part;
+    else return null;
+  }
+  return tot;
+}
+// 1.5 -> "1½", 0.333 -> "⅓", 2.37 -> "2.37"
+function fmtQty(q) {
+  const w = Math.floor(q + 1e-6), rem = q - w;
+  if (rem < 0.01) return String(w);
+  for (const [sym, v] of Object.entries(FRAC)) if (Math.abs(rem - v) < 0.01) return (w || '') + sym;
+  return String(Math.round(q * 100) / 100);
+}
+// snap to a "kitchen" fraction when close (0.98 -> 1, 0.49 -> 0.5)
+function nice(x) {
+  for (const d of [1, 2, 3, 4, 8]) { const n = Math.round(x * d); if (n > 0 && Math.abs(n / d - x) <= Math.max(0.01, x * 0.03)) return n / d; }
+  return Math.round(x * 100) / 100;
+}
+// "2 Tbsp (32 g)" -> 29.6 ml, "1 cup, sliced" -> 236.6, "240 ml" -> 240; null if no volume
+function volMl(label) {
+  const m = String(label || '').match(/(\d+\s+\d+\/\d+|\d+\/\d+|\d+(?:[.,]\d+)?|[½⅓⅔¼¾⅛])\s*(fl\.?\s*oz|fluid\s+ounces?|cups?|tablespoons?|tbsps?|tbs|teaspoons?|tsps?|ml|millilit(?:er|re)s?)\b/i);
+  if (!m) return null;
+  const q = parseQty(m[1]); if (!q) return null;
+  const u = m[2].toLowerCase();
+  const ml = /^(fl|fluid)/.test(u) ? VOL.floz : u.startsWith('cup') ? VOL.cup : /^(tablespoon|tbs)/.test(u) ? VOL.tbsp : /^(teaspoon|tsp)/.test(u) ? VOL.tsp : 1;
+  return q * ml;
+}
+// volume of one serving in ml. est = guessed with water density (no real volume data)
+function volInfo(f) {
+  const ml = volMl(f.servingLabel);
+  if (ml) return { ml, est: false };
+  if (f.servingG && f.gPerMl) return { ml: f.servingG / f.gPerMl, est: false };
+  if (f.servingG) return { ml: f.servingG, est: true };
+  return null;
+}
+// split portion list into non-volume measures ("1 banana") + density (g per ml) from the first volume one
+function classifyPortions(list) {
+  let gPerMl, measures = [];
+  for (const p of list) { const ml = volMl(p.label); if (ml) { gPerMl ??= p.g / ml; } else measures.push(p); }
+  return { measures: measures.length ? measures.slice(0, 8) : undefined, gPerMl };
+}
 function unitsOf(f) {
   const u = [{ v: 'serving', l: 'serving' + (f.servingLabel ? ` (${f.servingLabel})` : '') }];
-  if (f.servingG) u.push({ v: 'g', l: 'grams' });
   (f.measures || []).forEach((m, i) => u.push({ v: 'm' + i, l: `${m.label} (${r0(m.g)} g)` }));
+  const v = volInfo(f);
+  if (v) { const e = v.est ? ' (est.)' : ''; u.push({ v: 'cup', l: 'cups' + e }, { v: 'tbsp', l: 'tbsp' + e }, { v: 'tsp', l: 'tsp' + e }, { v: 'floz', l: 'fl oz' + e }); }
+  if (f.servingG) u.push({ v: 'g', l: 'grams' }, { v: 'oz', l: 'oz (weight)' });
   return u;
 }
+// how many servings is q of unit u
 function factor(f, q, u) {
-  if (u === 'g' && f.servingG) return q / f.servingG;
+  if (WT[u] && f.servingG) return q * WT[u] / f.servingG;
+  if (VOL[u]) { const v = volInfo(f); if (v) return q * VOL[u] / v.ml; }
   if (u && u[0] === 'm' && f.measures) { const m = f.measures[+u.slice(1)]; if (m && f.servingG) return q * m.g / f.servingG; }
   return q;
 }
 function qtyText(f, q, u) {
-  if (u === 'g') return `${r1(q)} g`;
-  if (u && u[0] === 'm' && f.measures) { const m = f.measures[+u.slice(1)]; if (m) return `${r1(q)} × ${m.label}`; }
-  return `${r1(q)} × ${f.servingLabel || 'serving'}`;
+  if (UNIT_NAME[u]) return `${fmtQty(q)} ${UNIT_NAME[u][q > 1 ? 1 : 0]}`;
+  if (u && u[0] === 'm' && f.measures) { const m = f.measures[+u.slice(1)]; if (m) return `${fmtQty(q)} × ${m.label}`; }
+  return `${fmtQty(q)} × ${f.servingLabel || 'serving'}`;
 }
 function defaultAmount(f) {
   if (f.last) return f.last;
   if (f.measures && f.measures.length) return { qty: 1, unit: 'm0' };
-  if (f.servingG === 100 && f.servingLabel === '100 g') return { qty: 100, unit: 'g' };
+  const per100 = /^100 (g|ml)$/.test(f.servingLabel || '');
+  const v = volInfo(f);
+  if (v && !v.est) { // has real volume data: show the serving in cups / tbsp / tsp
+    if (per100) return { qty: 1, unit: 'cup' };
+    const unit = v.ml >= 59 ? 'cup' : v.ml >= 14 ? 'tbsp' : 'tsp';
+    return { qty: nice(v.ml / VOL[unit]), unit };
+  }
+  if (per100) return { qty: 100, unit: 'g' };
   return { qty: 1, unit: 'serving' };
 }
 function makeEntry(food, qty, unit, meal, id) {
@@ -219,7 +286,7 @@ function totals(k) {
 const foodSub = f => [f.brand || (f.src === 'usda' ? 'Generic' : ''), f.servingLabel, r0(f.n.kcal) + ' kcal'].filter(Boolean).join(' · ');
 
 /* ---------- data sources ---------- */
-const OFF_FIELDS = 'code,product_name,product_name_en,brands,nutriments,serving_size,serving_quantity';
+const OFF_FIELDS = 'code,product_name,product_name_en,brands,nutriments,serving_size,serving_quantity,serving_quantity_unit,quantity';
 function fromOFF(p, code) {
   const n = p.nutriments || {};
   const name = (p.product_name_en || p.product_name || '').trim();
@@ -231,8 +298,11 @@ function fromOFF(p, code) {
   const servingG = sq > 0 ? sq : 100;
   const s = servingG / 100;
   const g = k => (n[k + '_100g'] != null ? +n[k + '_100g'] : null);
+  // drinks: OFF values are per 100 ml, so treat 1 ml = 1 "g"
+  const liquid = String(p.serving_quantity_unit).toLowerCase() === 'ml' || /\d\s*(ml|cl|l|fl\.?\s*oz)\b/i.test(p.quantity || '');
   return { key: 'off:' + code, src: 'off', barcode: code, name, brand: (p.brands || '').split(',')[0].trim(),
-    servingLabel: sq > 0 ? (p.serving_size || sq + ' g') : '100 g', servingG,
+    servingLabel: sq > 0 ? (p.serving_size || sq + (liquid ? ' ml' : ' g')) : liquid ? '100 ml' : '100 g', servingG,
+    gPerMl: liquid ? 1 : undefined,
     n: { kcal: +kcal * s, p: (g('proteins') ?? 0) * s, c: (g('carbohydrates') ?? 0) * s, f: (g('fat') ?? 0) * s } };
 }
 async function searchOFF(q) {
@@ -247,21 +317,56 @@ function fromUSDA(f) {
   let kcal = get(['208', '957', '958']);
   if (kcal == null) { const e = ns.find(n => /^Energy/.test(n.nutrientName) && n.unitName === 'kJ'); if (e) kcal = e.value / 4.184; }
   if (kcal == null) return null;
-  const measures = (f.foodMeasures || [])
+  const { measures, gPerMl } = classifyPortions((f.foodMeasures || [])
     .filter(m => m.gramWeight > 0 && m.disseminationText && !/not specified/i.test(m.disseminationText))
-    .sort((a, b) => (a.rank ?? 99) - (b.rank ?? 99)).slice(0, 8)
-    .map(m => ({ label: m.disseminationText, g: m.gramWeight }));
+    .sort((a, b) => (a.rank ?? 99) - (b.rank ?? 99))
+    .map(m => ({ label: m.disseminationText, g: m.gramWeight })));
   return { key: 'usda:' + f.fdcId, src: 'usda', name: f.description, brand: '', servingLabel: '100 g', servingG: 100,
-    measures: measures.length ? measures : undefined, n: { kcal, p: get(['203']) ?? 0, c: get(['205']) ?? 0, f: get(['204']) ?? 0 } };
+    measures, gPerMl, n: { kcal, p: get(['203']) ?? 0, c: get(['205']) ?? 0, f: get(['204']) ?? 0 } };
+}
+// search results often lack portions (cups etc.); the food-detail call has them
+async function enrichUSDA(f) {
+  const key = S.settings.usdaKey || 'DEMO_KEY';
+  const r = await fetch(`https://api.nal.usda.gov/fdc/v1/food/${f.key.slice(5)}?api_key=${encodeURIComponent(key)}`);
+  if (!r.ok) return null;
+  const j = await r.json();
+  const list = (j.foodPortions || []).filter(p => p.gramWeight > 0).map(p => {
+    const unit = p.measureUnit?.name && p.measureUnit.name !== 'undetermined' ? p.measureUnit.name : '';
+    const label = p.portionDescription && !/not specified/i.test(p.portionDescription) ? p.portionDescription : [p.amount || 1, unit, p.modifier].filter(Boolean).join(' ');
+    return { label: label.trim(), g: p.gramWeight };
+  }).filter(p => p.label && !/not specified/i.test(p.label));
+  return classifyPortions(list);
 }
 async function searchUSDA(q) {
   const key = S.settings.usdaKey || 'DEMO_KEY';
-  const u = `https://api.nal.usda.gov/fdc/v1/foods/search?api_key=${encodeURIComponent(key)}&query=${encodeURIComponent(q)}&dataType=${encodeURIComponent('Foundation,SR Legacy,Survey (FNDDS)')}&pageSize=20`;
+  const u = `https://api.nal.usda.gov/fdc/v1/foods/search?api_key=${encodeURIComponent(key)}&query=${encodeURIComponent(q)}&dataType=Foundation,SR%20Legacy,Survey%20(FNDDS)&pageSize=20`; // USDA rejects %28 %29: keep ( ) raw
   const r = await fetch(u);
-  if (r.status === 429) throw new Error('rate limited — add a free USDA key in Settings');
-  if (!r.ok) throw new Error('HTTP ' + r.status);
+  if (r.status === 429) throw new Error(S.settings.usdaKey ? 'your key hit its hourly limit' : 'rate limited — add a free USDA key in Settings');
+  if (r.status === 403 || r.status === 401) {
+    const j = await r.json().catch(() => ({}));
+    throw new Error(`key rejected (${j?.error?.code || 'HTTP ' + r.status}) — re-copy it in Settings`);
+  }
+  if (!r.ok) throw new Error(`USDA server error (HTTP ${r.status}) — try again in a minute`);
   const j = await r.json();
   return (j.foods || []).map(fromUSDA).filter(Boolean);
+}
+// Pret US menu: bundled file (pret-us.json), pulled from pret.com product pages
+let pretMenu = null;
+const norm = s => String(s).normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[’`]/g, "'").toLowerCase();
+async function loadPret() {
+  if (pretMenu) return pretMenu;
+  const j = await fetch('pret-us.json').then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); });
+  pretMenu = j.items.map(([name, sku, cat, kcal, p, c, f, note]) => Object.defineProperty({
+    key: 'pret:' + sku, src: 'pret', name, brand: 'Pret A Manger', note, servingLabel: '1 item', servingG: null,
+    n: { kcal, p, c, f } }, 'hay', { value: norm(name + ' ' + cat) })); // hidden search text, not saved with entries
+  pretMenu.fetched = j.fetched;
+  return pretMenu;
+}
+async function searchPret(q) {
+  const menu = await loadPret();
+  const words = norm(q).split(/\s+/).filter(w => w && !/^(pret|prets|pret's|a|manger)$/.test(w));
+  if (!words.length) return /pret/.test(norm(q)) ? menu.slice(0, 40) : []; // just "pret": show the menu
+  return menu.filter(f => words.every(w => f.hay.includes(w))).slice(0, 25);
 }
 async function lookupBarcode(code) {
   code = code.replace(/\D/g, '');
@@ -392,7 +497,8 @@ function renderSettings() {
   <div class="card"><h3>Food search</h3>
     <p class="sub">Generic foods (e.g. "banana", "chicken breast") come from USDA FoodData Central. The shared demo key only allows ~30 searches an hour; a free personal key raises that to 1,000/hr. <a href="https://fdc.nal.usda.gov/api-key-signup" target="_blank" rel="noopener" style="color:var(--accent)">Get a free key</a>.</p>
     <label>USDA API key<input id="uKey" autocomplete="off" placeholder="DEMO_KEY" value="${esc(s.usdaKey)}"></label>
-    <button class="btn block" data-act="save-key">Save key</button>
+    <div class="grid2" style="margin-top:10px"><button class="btn" data-act="save-key">Save key</button><button class="btn" data-act="test-key">Test key</button></div>
+    <div class="sub" id="keyStatus" style="margin-top:8px">${s.usdaKey ? `Saved key: ${esc(s.usdaKey.slice(0, 4))}…${esc(s.usdaKey.slice(-4))} (${s.usdaKey.length} characters)` : 'Using the shared demo key.'}</div>
   </div>
   <div class="card"><h3>Your data</h3>
     <p class="sub">Everything is stored only in this browser on this device (${nDays} day${nDays === 1 ? '' : 's'} logged, ${nFoods} saved food${nFoods === 1 ? '' : 's'}). Export a backup now and then.</p>
@@ -400,7 +506,7 @@ function renderSettings() {
     <input type="file" id="importFile" accept="application/json,.json" hidden>
     <button class="btn danger block" data-act="reset">Erase all data</button>
   </div>
-  <p class="sub" style="text-align:center">Barcode data: Open Food Facts · Generic foods: USDA FoodData Central</p>`;
+  <p class="sub" style="text-align:center">Barcode data: Open Food Facts · Generic foods: USDA FoodData Central · Pret: pret.com US menu (pulled Dec 15, 2026)</p>`;
   const chk = () => { const k = num($('#gK').value) || 0, cal = (num($('#gP').value) || 0) * 4 + (num($('#gC').value) || 0) * 4 + (num($('#gF').value) || 0) * 9;
     $('#macroCheck').textContent = `Macros add up to ${r0(cal)} kcal${k ? ` (${cal > k ? '+' : ''}${r0(cal - k)} vs. calorie goal)` : ''}.`; };
   ['gK', 'gP', 'gC', 'gF'].forEach(id => $('#' + id).addEventListener('input', chk)); chk();
@@ -436,9 +542,10 @@ function foodRows(list) {
 function renderAddBody() {
   const body = $('#addBody'); if (!body) return;
   if (A.res) {
-    const { loading, local, usda, off, usdaErr, offErr } = A.res;
+    const { local, usda, off, usdaErr, offErr, pret } = A.res;
     let h = '';
     if (local.length) h += `<div class="sect">Your foods</div><div class="list">${foodRows(local)}</div>`;
+    if (pret && pret.length) h += `<div class="sect">Pret A Manger (US menu)</div><div class="list">${foodRows(pret)}</div>`;
     h += `<div class="sect">Generic (USDA)</div>` + (usda ? (usda.length ? `<div class="list">${foodRows(usda)}</div>` : '<div class="empty">No matches.</div>') : usdaErr ? `<div class="empty">USDA search failed: ${esc(usdaErr)}</div>` : '<div class="spin"></div>');
     h += `<div class="sect">Brands (Open Food Facts)</div>` + (off ? (off.length ? `<div class="list">${foodRows(off)}</div>` : '<div class="empty">No matches.</div>') : offErr ? `<div class="empty">Open Food Facts search failed: ${esc(offErr)}</div>` : '<div class="spin"></div>');
     h += `<button class="btn block" data-act="create">Can't find it? Create a food</button>`;
@@ -466,45 +573,75 @@ async function doSearch(q) {
   A.res = { local, usda: null, off: null }; renderAddBody();
   const upd = (k, p) => p.then(v => { if (seq === searchSeq && A?.res) { A.res[k] = v; renderAddBody(); } })
     .catch(e => { if (seq === searchSeq && A?.res) { A.res[k + 'Err'] = e.message || 'network error'; renderAddBody(); } });
-  upd('usda', searchUSDA(q)); upd('off', searchOFF(q));
+  upd('pret', searchPret(q)); upd('usda', searchUSDA(q)); upd('off', searchOFF(q));
 }
 
 function openFood(food, opts = {}) {
   const saved = S.foods[food.key];
   const f = saved ? { ...food, mine: saved.mine, last: saved.last } : food;
   const amt = opts.entryId ? { qty: opts.qty, unit: opts.unit } : defaultAmount(f);
-  D = { food: f, qty: amt.qty, unit: amt.unit, meal: opts.meal || A?.meal || defaultMeal(), entryId: opts.entryId, back: opts.back };
+  D = { food: f, qty: amt.qty, unit: amt.unit, meal: opts.meal || A?.meal || defaultMeal(), entryId: opts.entryId, back: opts.back, touched: !!opts.entryId || !!f.last };
   renderFood(); showSheet();
+  if (f.src === 'usda' && !f.enriched) { // pull cup/tbsp data in the background
+    const mine = D;
+    enrichUSDA(f).then(x => {
+      if (!x) return;
+      Object.assign(f, { measures: x.measures ?? f.measures, gPerMl: x.gPerMl ?? f.gPerMl, enriched: true });
+      if (S.foods[f.key]) { Object.assign(S.foods[f.key], { measures: f.measures, gPerMl: f.gPerMl, enriched: true }); save(); }
+      if (D !== mine) return;
+      if (!D.touched) { const a = defaultAmount(f); D.qty = a.qty; D.unit = a.unit; }
+      renderFood();
+    }).catch(() => {});
+  }
 }
 function renderFood() {
   const f = D.food, canStar = f.src !== 'quick';
   inner.innerHTML = `<header class="sheethead"><button class="icon" data-act="${D.back ? 'back' : 'close'}" aria-label="Back">${D.back ? '‹' : '✕'}</button><h2>${D.entryId ? 'Edit entry' : 'Add food'}</h2>
     ${canStar ? `<button class="icon star ${f.mine ? 'on' : ''}" data-act="star" aria-label="Save to My foods">${f.mine ? '★' : '☆'}</button>` : '<span></span>'}</header>
   <div class="fname">${esc(f.name)}</div>
-  <div class="sub">${esc([f.brand, { off: 'Open Food Facts', usda: 'USDA', my: 'My food' }[f.src], f.barcode].filter(Boolean).join(' · '))}</div>
+  <div class="sub">${esc([f.brand, { off: 'Open Food Facts', usda: 'USDA', my: 'My food', pret: 'pret.com US menu' }[f.src], f.barcode].filter(Boolean).join(' · '))}</div>
+  ${f.note ? `<div class="note">⚠️ ${esc(f.note)}</div>` : ''}
   <div class="card" style="margin-top:12px">
-    <div class="grid2"><label>Amount<input id="qty" type="number" inputmode="decimal" step="any" min="0" value="${r1(D.qty)}"></label>
+    <div class="grid2"><label>Amount<select id="qsel">${PORTIONS.map(p => `<option value="${p}">${fmtQty(p)}</option>`).join('')}<option value="custom">Other amount…</option></select></label>
       <label>Unit<select id="unit">${unitsOf(f).map(u => `<option value="${u.v}" ${u.v === D.unit ? 'selected' : ''}>${esc(u.l)}</option>`).join('')}</select></label></div>
+    <label id="qcWrap" hidden>Type the amount (e.g. 2, 1.5, 1 1/2)<input id="qcustom" inputmode="decimal" autocomplete="off"></label>
     <label>Meal<select id="meal">${MEALS.map(m => `<option ${m === D.meal ? 'selected' : ''}>${m}</option>`).join('')}</select></label>
     <div id="preview"></div>
   </div>
   <button class="btn primary block" data-act="save-entry">${D.entryId ? 'Save changes' : 'Add to diary'}</button>
   ${D.entryId ? '<button class="btn danger block" data-act="del-entry">Delete entry</button>' : ''}`;
+  // show qty in the dropdown if it's a standard portion, else in the typed box
+  const setQty = q => {
+    D.qty = q;
+    const p = PORTIONS.find(x => Math.abs(x - q) < 0.002);
+    $('#qsel').value = p != null ? String(p) : 'custom';
+    $('#qcWrap').hidden = p != null;
+    if (p == null) $('#qcustom').value = String(Math.round(q * 100) / 100);
+  };
   const upd = () => {
-    D.qty = num($('#qty').value) ?? 0; D.unit = $('#unit').value; D.meal = $('#meal').value;
+    D.unit = $('#unit').value; D.meal = $('#meal').value;
     const e = makeEntry(f, D.qty, D.unit, D.meal), mc = e.p * 4 + e.c * 4 + e.f * 9 || 1;
     $('#preview').innerHTML = `<div class="preview"><div><div class="bigk num">${r0(e.kcal)}</div><div class="sub">kcal</div></div>
       <div class="mgrid"><div><b style="color:var(--p)">${r1(e.p)}g</b><span>protein</span></div><div><b style="color:var(--c)">${r1(e.c)}g</b><span>carbs</span></div><div><b style="color:var(--f)">${r1(e.f)}g</b><span>fat</span></div></div></div>
       <div class="splitbar"><i style="width:${e.p * 4 / mc * 100}%;background:var(--p)"></i><i style="width:${e.c * 4 / mc * 100}%;background:var(--c)"></i><i style="width:${e.f * 9 / mc * 100}%;background:var(--f)"></i></div>`;
   };
-  $('#qty').addEventListener('input', upd);
-  $('#meal').addEventListener('change', upd);
-  $('#unit').addEventListener('change', () => { // keep the same amount of food when switching units
-    const k = factor(f, D.qty || 1, D.unit), nu = $('#unit').value, per = factor(f, 1, nu);
-    $('#qty').value = per ? r1(k / per) : 1;
+  $('#qsel').addEventListener('change', e => {
+    D.touched = true;
+    if (e.target.value === 'custom') {
+      $('#qcWrap').hidden = false; $('#qcustom').value = String(Math.round(D.qty * 100) / 100);
+      $('#qcustom').focus(); $('#qcustom').select();
+    } else { D.qty = +e.target.value; $('#qcWrap').hidden = true; }
     upd();
   });
-  $('#qty').addEventListener('focus', e => e.target.select());
+  $('#qcustom').addEventListener('input', e => { D.touched = true; D.qty = parseQty(e.target.value) ?? 0; upd(); });
+  $('#meal').addEventListener('change', upd);
+  $('#unit').addEventListener('change', () => { // keep the same amount of food when switching units
+    D.touched = true;
+    const k = factor(f, D.qty || 1, D.unit), per = factor(f, 1, $('#unit').value);
+    setQty(per ? nice(k / per) : 1);
+    upd();
+  });
+  setQty(D.qty);
   upd();
 }
 function saveEntry() {
@@ -539,7 +676,8 @@ function openCreate(pre = {}) {
   <div class="card">
     <label>Name<input id="cN" value="${esc(pre.name)}" placeholder="e.g. Protein bar"></label>
     <label>Brand (optional)<input id="cB" value="${esc(pre.brand)}"></label>
-    <div class="grid2"><label>Serving size<input id="cS" placeholder="1 bar" value="1 serving"></label><label>Serving weight (g, optional)<input id="cG" type="number" inputmode="decimal" placeholder="e.g. 40"></label></div>
+    <div class="grid2"><label>Serving size<input id="cS" placeholder="e.g. 2 tbsp, 1 cup, 1 bar" value="1 serving"></label><label>Serving weight (g, optional)<input id="cG" type="number" inputmode="decimal" placeholder="e.g. 40"></label></div>
+    <div class="sub" style="margin-top:6px">Tip: copy the label's serving (like "2 tbsp" or "1 cup") so you can log it in cups/tbsp/tsp later.</div>
     <div class="sect" style="margin-left:0">Per serving</div>
     <div class="grid4"><label>Calories<input id="cK" type="number" inputmode="decimal"></label><label>Protein g<input id="cP" type="number" inputmode="decimal"></label><label>Carbs g<input id="cC" type="number" inputmode="decimal"></label><label>Fat g<input id="cF" type="number" inputmode="decimal"></label></div>
     <label>Barcode (optional)<input id="cBc" inputmode="numeric" value="${esc(pre.barcode)}"></label>
@@ -677,7 +815,14 @@ document.addEventListener('click', ev => {
       const s = S.settings; s.kcal = num($('#gK').value) || s.kcal; s.p = num($('#gP').value) ?? s.p; s.c = num($('#gC').value) ?? s.c; s.f = num($('#gF').value) ?? s.f; s.wUnit = $('#wU').value;
       save(); toast('Goals saved'); break;
     }
-    case 'save-key': S.settings.usdaKey = $('#uKey').value.trim(); save(); toast('Key saved'); break;
+    case 'save-key': // keys are letters/digits only; strip spaces, quotes or "api_key=" picked up when pasting
+      S.settings.usdaKey = $('#uKey').value.trim().replace(/^.*api_key=/i, '').replace(/[^A-Za-z0-9]/g, ''); save(); render(); toast('Key saved'); break;
+    case 'test-key': {
+      const st = $('#keyStatus'); st.textContent = 'Testing…';
+      searchUSDA('apple').then(r => { st.textContent = `✅ Key works (${r.length} results for "apple").`; })
+        .catch(e => { st.textContent = '❌ ' + e.message; });
+      break;
+    }
     case 'export': exportData(); break;
     case 'import': $('#importFile').click(); break;
     case 'reset': if (confirm('Erase ALL logged food, saved foods, weights and settings? This cannot be undone.')) { S = defaults(); save(); render(); toast('All data erased'); } break;
